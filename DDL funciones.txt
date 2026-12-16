@@ -1,0 +1,210 @@
+-- FUNCIONES, AON DDL (CREATE FUNCTION, PERO DENTRO TIRNRN DQL SELECT Y DML IINSERT/UPDATE/CALL)
+/* 
+1. Diseñe una función en SQL llamada 'f_dias_retraso' que determine 
+de forma precisa los días de demora acumulados de un alquiler específico. 
+Este cálculo es un componente crítico que será utilizado por otros 
+procedimientos para calcular multas económicas o días de sanción.
+
+Reglas de negocio para el cálculo:
+    1. Préstamos en regla: Si el libro se devolvió a tiempo o antes de su 
+       fecha límite, la penalización de días debe ser 0.
+    2. Préstamos activos (no devueltos): Si la copia física aún no ha 
+       sido devuelta, se calcularán los días de retraso evaluando la 
+       diferencia entre la fecha límite y la fecha actual del sistema (CURDATE).
+       Si a fecha de hoy aún no ha vencido, devolverá 0.
+    3. Préstamos devueltos con retraso: Si ya fue devuelto pero fuera 
+       de plazo, se calculará la diferencia exacta entre la 
+       'fechaLimiteDevolucion' y la 'fechaDevolucionEfectiva'.
+
+Instrucciones:
+    1. Parámetro de entrada: 'p_alquilerId' (INT).
+    2. Valor de retorno: Un número entero (INT) indicando los días de retraso.
+    3. La función debe ser deterministica.
+*/
+	
+DELIMITER //
+
+CREATE OR REPLACE FUNCTION f_dias_retraso(p_alquilerId INT) 
+RETURNS INT
+DETERMINISTIC
+BEGIN
+    DECLARE v_fechaLimite DATE;
+    DECLARE v_fechaEfectiva DATE;
+    DECLARE v_diasRetraso INT DEFAULT 0;
+
+    -- Obtener las fechas del alquiler
+    SELECT fechaLimiteDevolucion, fechaDevolucionEfectiva 
+    INTO v_fechaLimite, v_fechaEfectiva
+    FROM Alquileres
+    WHERE id = p_alquilerId;
+
+    -- Lógica de negocio (Evaluación de fechas)
+    IF v_fechaEfectiva IS NOT NULL THEN
+        -- El libro ya fue devuelto
+        IF v_fechaEfectiva > v_fechaLimite THEN
+            SET v_diasRetraso = DATEDIFF(v_fechaEfectiva, v_fechaLimite);
+        ELSE
+            SET v_diasRetraso = 0; -- Devuelto a tiempo
+        END IF;
+    ELSE
+        -- El libro NO ha sido devuelto aún
+        IF CURDATE() > v_fechaLimite THEN
+            SET v_diasRetraso = DATEDIFF(CURDATE(), v_fechaLimite);
+        ELSE
+            SET v_diasRetraso = 0; -- Aún está dentro de plazo
+        END IF;
+    END IF;
+
+    RETURN v_diasRetraso;
+END //
+
+DELIMITER ;
+	
+-- ==================================================================================================================================
+-- PRUEBAS DE LA FUNCIÓN: f_dias_retraso (Usando los alquileres ya insertados)
+-- ==================================================================================================================================
+/*
+SELECT 
+    f_dias_retraso(1) AS alquiler1_a_tiempo_esp_0,
+    f_dias_retraso(2) AS alquiler2_activo,
+    f_dias_retraso(3) AS alquiler3_tarde_esp_7,
+    f_dias_retraso(6) AS alquiler6_activo;
+*/	
+	
+	
+-- PROCEDIMIENTOS
+/* 
+1. Diseñe un stored procedure llamado 'p_registrar_alquiler' que procese 
+la salida de un ejemplar físico de la biblioteca, garantizando la 
+integridad del sistema y aplicando las políticas de bloqueo a usuarios.
+
+Reglas de negocio:
+    1. Validación de estado: Antes de procesar el préstamo, el sistema 
+       debe verificar si el cliente está sancionado.
+    2. Política de rechazo: Si el cliente está sancionado, la operación 
+       debe abortar inmediatamente lanzando una excepción controlada (SIGNAL) 
+       con el mensaje: "El cliente está sancionado y no puede alquilar libros".
+    3. Registro del alquiler: Si el cliente es apto, se generará un nuevo 
+       registro en la tabla 'Alquileres' con:
+            - fechaAlquiler: La fecha actual del sistema.
+            - fechaLimiteDevolucion: Exactamente 15 días posteriores a la fecha actual.
+
+Instrucciones:
+    1. Parámetros de entrada: 'p_clienteId' (INT) y 'p_copiaFisicaCodigo' (VARCHAR).
+    2. Implemente manejo de errores (DECLARE EXIT HANDLER) y gestione la 
+       lógica dentro de una transacción (START TRANSACTION / COMMIT) para 
+       evitar inserciones huérfanas en caso de fallos inesperados.
+*/
+
+DELIMITER //
+
+CREATE OR REPLACE PROCEDURE p_registrar_alquiler(
+	IN p_clienteId INT,
+	IN p_copiaFisicaCodigo VARCHAR(255)
+)
+BEGIN
+	DECLARE v_existe INT DEFAULT 0;
+	DECLARE v_fechaSancion DATE DEFAULT NULL;
+	
+	DECLARE EXIT HANDLER FOR SQLEXCEPTION
+  BEGIN
+      ROLLBACK;
+      RESIGNAL;
+  END;
+
+	START TRANSACTION;
+
+		SELECT COUNT(*) INTO v_existe
+		FROM Clientes
+		WHERE id = p_clienteId;
+
+		IF v_existe = 0 THEN
+			SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El cliente especificado no existe.';
+		END IF;
+
+
+		SELECT c.fechaSancion
+		INTO v_fechaSancion
+		FROM clientes c
+		WHERE c.id = p_clienteId;
+
+		IF v_fechaSancion IS NOT NULL THEN
+			SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'El cliente esta sancionado y no puede alquilar libros';
+		END IF;
+ 
+		INSERT INTO alquileres (clienteId, copiaFisicaCodigoBarras, fechaAlquiler, fechaLimiteDevolucion) 
+		VALUES (p_clienteId, p_copiaFisicaCodigo, CURDATE(), DATE_ADD(CURDATE(), INTERVAL 15 DAY));  
+	COMMIT;
+END //
+
+DELIMITER ;
+
+-- ==================================================================================================================================
+-- PRUEBAS DEL PROCEDIMIENTO: p_registrar_alquiler
+-- ==================================================================================================================================
+-- Caso Positivo: Cliente 1 (limpio, solo tiene 1 activo: el ID 2) alquila 'CB-0001' (libre y 'Bien') -> Debe funcionar
+-- CALL p_registrar_alquiler(1, 'CB-0001');
+-- SELECT * FROM Alquileres WHERE clienteId = 1;
+
+-- Caso Negativo 1: Cliente 2 (sancionado desde '2026-09-22') intenta alquilar 'CB-0003' -> Error cliente sancionado
+-- CALL p_registrar_alquiler(2, 'CB-0003');
+
+-- Caso Negativo 2: Cliente 999 (inexistente) intenta alquilar 'CB-0003' -> Error cliente no existe
+-- CALL p_registrar_alquiler(999, 'CB-0003');
+  
+  
+    
+/*
+2. Cree un procedimiento almacenado llamado 'p_sancionar_morosos' (sin 
+parámetros de entrada).
+
+Su objetivo es realizar una auditoría de todos los alquileres en curso 
+y actualizar el estado de los clientes infractores.
+
+Reglas de negocio:
+    1. Se considera un "alquiler gravemente atrasado" aquel que actualmente 
+       sigue activo (fechaDevolucionEfectiva IS NULL) y cuya fecha límite 
+       de devolución haya sido superada en más de 30 días respecto a hoy.
+    2. Todo cliente que posea al menos un alquiler gravemente atrasado 
+       debe ser marcado automáticamente en el sistema como sancionado
+		 con fecha actual.
+
+Instrucciones:
+    1. Resuelva la actualización masiva de la forma más óptima posible 
+       (preferiblemente mediante un UPDATE con JOIN).
+    2. Asegúrese de no modificar la fecha de los que ya estuvieran 
+       sancionados previamente para optimizar el rendimiento.
+*/
+
+DELIMITER //
+
+CREATE OR REPLACE PROCEDURE p_sancionar_morosos()
+BEGIN
+
+	UPDATE Clientes c
+    	JOIN Alquileres a ON c.id = a.clienteId
+    	SET c.fechaSancion = CURDATE()
+    	WHERE a.fechaDevolucionEfectiva IS NULL -- No ha sido devuelto aun
+      	AND DATEDIFF(CURDATE(), a.fechaLimiteDevolucion) > 30 -- Más de 30 días de retraso
+      	AND c.fechaSancion IS NULL; -- Condición de optimización: solo actualiza si no estaba ya sancionado
+
+END //
+
+DELIMITER ;
+
+-- ==================================================================================================================================
+-- PRUEBAS DEL PROCEDIMIENTO: p_sancionar_morosos
+-- ==================================================================================================================================
+-- Insertamos un alquiler antiguo al Cliente 4 (sin devolver, límite hace 40 días) para comprobar que lo sanciona:
+/*
+INSERT INTO Alquileres (id, clienteId, fechaLimiteDevolucion, fechaDevolucionEfectiva, copiaFisicaCodigoBarras, fechaAlquiler)
+VALUES (15, 4, DATE_SUB(CURDATE(), INTERVAL 40 DAY), NULL, 'CB-0005', DATE_SUB(CURDATE(), INTERVAL 55 DAY));
+*/
+
+-- Antes: Cliente 4 tiene fechaSancion = NULL;
+-- SELECT id, numeroSocio, fechaSancion FROM Clientes;
+
+-- CALL p_sancionar_morosos();
+
+-- Después: Cliente 4 pasa a tener fechaSancion = CURDATE(); Cliente 2 mantiene intacta su fecha '2026-09-22'
+-- SELECT id, numeroSocio, fechaSancion FROM Clientes;

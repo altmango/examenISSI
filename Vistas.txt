@@ -1,0 +1,156 @@
+-- VISTAS (DDL: CREATE VIEW, CON CONSULTAS SELECT DENTRO)
+-- Implementan los atributos derivados (RN.4 y RN.5) y consultas recurrentes.
+-- Las vistas NO guardan datos: se calculan en el momento de consultarlas.
+
+-- ==================================================================================================================================
+-- VISTA 1: v_estado_alquiler (R.N.4 - Estado del alquiler calculable)
+-- Regla de negocio:
+--   - Si fechaDevolucionEfectiva NO es nula          -> 'devuelto'
+--   - Si hoy es posterior a fechaLimiteDevolucion    -> 'vencido'
+--   - Si hoy es anterior o igual a la fecha limite   -> 'activo'
+-- ==================================================================================================================================
+
+CREATE VIEW v_estado_alquiler AS
+SELECT 
+    a.id,
+    a.clienteId,
+    a.copiaFisicaCodigoBarras,
+    a.fechaAlquiler,
+    a.fechaLimiteDevolucion,
+    a.fechaDevolucionEfectiva,
+    CASE
+        WHEN a.fechaDevolucionEfectiva IS NOT NULL THEN 'devuelto'
+        WHEN CURDATE() > a.fechaLimiteDevolucion      THEN 'vencido'
+        ELSE 'activo'
+    END AS estadoAlquiler
+FROM Alquileres a;
+
+-- ==================================================================================================================================
+-- VISTA 2: v_disponibilidad_copias (R.N.5 - Disponibilidad derivada de los alquileres)
+-- Regla de negocio:
+--   - 'disponible'    : no tiene ningún alquiler activo (fechaDevolucionEfectiva IS NULL)
+--   - 'noDisponible'  : tiene al menos un alquiler activo
+-- ==================================================================================================================================
+
+CREATE VIEW v_disponibilidad_copias AS
+SELECT 
+    cf.codigoBarras,
+    cf.libroIsbn,
+    cf.sucursalId,
+    cf.estado,
+    cf.estanteria,
+    CASE
+        WHEN EXISTS (
+            SELECT 1
+            FROM Alquileres a
+            WHERE a.copiaFisicaCodigoBarras = cf.codigoBarras
+              AND a.fechaDevolucionEfectiva IS NULL
+        ) THEN 'noDisponible'
+        ELSE 'disponible'
+    END AS disponibilidad
+FROM CopiasFisicas cf;
+
+-- ==================================================================================================================================
+-- VISTA 3: v_catalogo_libros (R.F.5.1 y R.F.5.3 - Catálogo con escritores y géneros)
+-- Muestra cada libro con todos sus escritores y todos sus géneros en una sola fila (GROUP_CONCAT).
+-- ==================================================================================================================================
+
+CREATE VIEW v_catalogo_libros AS
+SELECT 
+    l.isbn,
+    l.titulo,
+    l.añoPublicacion,
+    l.editorial,
+    l.idioma,
+    GROUP_CONCAT(DISTINCT CONCAT(e.nombre, ' ', e.apellido) ORDER BY e.apellido SEPARATOR ', ') AS escritores,
+    GROUP_CONCAT(DISTINCT g.nombre ORDER BY g.nombre SEPARATOR ', ') AS generos
+FROM Libros l
+LEFT JOIN LibrosEscritores le ON le.libroIsbn = l.isbn
+LEFT JOIN Escritores e        ON e.id = le.escritorId
+LEFT JOIN LibrosGeneros lg    ON lg.libroIsbn = l.isbn
+LEFT JOIN Generos g           ON g.id = lg.generoId
+GROUP BY l.isbn, l.titulo, l.añoPublicacion, l.editorial, l.idioma;
+
+-- ==================================================================================================================================
+-- VISTA 4: v_ocupacion_sucursales (R.F.7.4 - Ocupación de sucursal frente a su capacidad máxima)
+-- Muestra copias depositadas y porcentaje de ocupación de cada sede (R.N.7).
+-- ==================================================================================================================================
+
+CREATE VIEW v_ocupacion_sucursales AS
+SELECT 
+    s.id,
+    s.nombreSucursal,
+    s.direccion,
+    s.capacidadMaxima,
+    COUNT(cf.codigoBarras) AS copiasDepositadas,
+    ROUND(COUNT(cf.codigoBarras) / s.capacidadMaxima * 100, 2) AS porcentajeOcupacion
+FROM Sucursales s
+LEFT JOIN CopiasFisicas cf ON cf.sucursalId = s.id
+GROUP BY s.id, s.nombreSucursal, s.direccion, s.capacidadMaxima;
+
+-- ==================================================================================================================================
+-- VISTA 5: v_historial_cliente (R.F.4 - Historial de alquileres de un cliente con días de retraso)
+-- Reutiliza la función f_dias_retraso() y la vista v_estado_alquiler.
+-- ==================================================================================================================================
+
+CREATE VIEW v_historial_cliente AS
+SELECT 
+    c.numeroSocio,
+    u.nombre,
+    u.apellido,
+    l.titulo,
+    cf.codigoBarras,
+    a.fechaAlquiler,
+    a.fechaLimiteDevolucion,
+    a.fechaDevolucionEfectiva,
+    ve.estadoAlquiler,
+    f_dias_retraso(a.id) AS diasRetraso
+FROM Alquileres a
+JOIN Clientes c       ON c.id = a.clienteId
+JOIN Usuarios u       ON u.id = c.usuarioId
+JOIN CopiasFisicas cf ON cf.codigoBarras = a.copiaFisicaCodigoBarras
+JOIN Libros l         ON l.isbn = cf.libroIsbn
+JOIN v_estado_alquiler ve ON ve.id = a.id;
+
+-- ==================================================================================================================================
+-- PRUEBAS DE LAS VISTAS
+-- ==================================================================================================================================
+/*
+-- Ver todos los alquileres con su estado calculado (RN.4)
+SELECT * FROM v_estado_alquiler;
+
+-- Ver solo los alquileres vencidos (R.F.4.2)
+SELECT * FROM v_estado_alquiler WHERE estadoAlquiler = 'vencido';
+
+-- Ver solo los alquileres activos (R.F.4.1)
+SELECT * FROM v_estado_alquiler WHERE estadoAlquiler = 'activo';
+
+-- Ver disponibilidad de una copia concreta (R.F.6.2)
+SELECT * FROM v_disponibilidad_copias WHERE codigoBarras = 'CB-0002';
+
+-- Ver todas las copias disponibles y en buen estado (listas para alquilar, RN.3)
+SELECT * FROM v_disponibilidad_copias WHERE disponibilidad = 'disponible' AND estado = 'Bien';
+
+-- Ver el catálogo completo con escritores y géneros (R.F.5.1)
+SELECT * FROM v_catalogo_libros;
+
+-- Filtrar el catálogo por género usando la vista (R.F.5.2)
+SELECT * FROM v_catalogo_libros WHERE generos LIKE '%Fantasía épica%';
+
+-- Ver ocupación de sucursales (R.F.7.4)
+SELECT * FROM v_ocupacion_sucursales;
+
+-- Ver el historial completo de un cliente (R.F.4)
+SELECT * FROM v_historial_cliente WHERE numeroSocio = 1;
+*/
+
+-- ==================================================================================================================================
+-- BORRADO DE LAS VISTAS (si necesitas recrearlas)
+-- ==================================================================================================================================
+/*
+DROP VIEW IF EXISTS v_historial_cliente;
+DROP VIEW IF EXISTS v_ocupacion_sucursales;
+DROP VIEW IF EXISTS v_catalogo_libros;
+DROP VIEW IF EXISTS v_disponibilidad_copias;
+DROP VIEW IF EXISTS v_estado_alquiler;
+*/
